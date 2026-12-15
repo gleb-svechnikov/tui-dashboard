@@ -115,6 +115,25 @@ def spark(values, width):
     return "".join(SPARK[min(4, int(v / top * 4.999))] for v in vals).rjust(width, " ")
 
 
+def hermes_procs():
+    """(pid, real CLI args) of every running Hermes process.
+
+    The launcher is `python3 -I -c '<long inline script that mentions hermes_cli>' ARGS...`,
+    so grepping the command line matches every Hermes process; read argv instead."""
+    procs = []
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            argv = Path(path).read_bytes().decode(errors="replace").split("\0")[:-1]
+        except OSError:
+            continue
+        if "-c" not in argv:
+            continue
+        i = argv.index("-c")
+        if i + 1 < len(argv) and "hermes_cli.main" in argv[i + 1] and "/.hermes/" in argv[0]:
+            procs.append((int(path.split("/")[2]), argv[i + 2:]))
+    return procs
+
+
 def hermes_info():
     """Read Hermes state from ~/.hermes without starting it."""
     h = HOME / ".hermes"
@@ -137,9 +156,21 @@ def hermes_info():
     info["skills"] = sum(1 for _ in (h / "skills").rglob("SKILL.md")) if (h / "skills").exists() else 0
     info["memories"] = len(list((h / "memories").glob("*"))) if (h / "memories").exists() else 0
     info["cron"] = len(list((h / "cron").glob("*"))) if (h / "cron").exists() else 0
-    procs = run(["pgrep", "-af", "hermes"])
-    info["gateway"] = "gateway" in procs
-    info["running"] = any(k in procs for k in (" chat", " -z", "hermes_cli", "tui"))
+    procs = hermes_procs()
+    gw_pids = {pid for pid, args in procs if args[:1] == ["gateway"]}
+    info["gateway"] = bool(gw_pids)
+    # A terminal session: `hermes` (no args = TUI), `hermes chat`, `hermes -z ...`
+    info["cli"] = sum(1 for _, args in procs if not args or "chat" in args or "-z" in args or "--tui" in args)
+    # Telegram turns in progress, from the gateway's own status file (only if that gateway is alive)
+    info["active"], info["platforms"] = 0, {}
+    try:
+        gs = json.loads(read(h / "gateway_state.json") or "{}")
+        if gs.get("pid") in gw_pids:
+            info["active"] = int(gs.get("active_agents") or 0)
+            info["platforms"] = {k: v.get("state", "?") for k, v in (gs.get("platforms") or {}).items()}
+    except Exception:
+        pass
+    info["running"] = info["active"] > 0
     info["updating"] = (h / ".hermes-update-in-progress.lock").exists() and bool(run(["pgrep", "-f", "hermes.*update"]).strip())
     for name, key in (("agent.log", "last"), ("errors.log", "error")):
         lines = [l for l in read(h / "logs" / name).splitlines() if l.strip()]
@@ -482,15 +513,26 @@ def draw(scr, meter, data, show_logs, frame):
             return
         state = "INSTALLING" if "install" in hermes else "OFFLINE" if hermes in ("not installed", "?") else "IDLE"
         sattr = c["yellow"] | B if state == "INSTALLING" else c["red"] | B if state == "OFFLINE" else c["green"] | B
-        if hi.get("running"):
-            state, sattr = "THINKING" if frame % 2 else "THINKING.", c["mag"] | B
+        with data.lock:
+            svg_job = data.containers.get("svg-llamacpp", {}).get("State") == "running"
+        dots = "." * (frame % 3 + 1)
+        if svg_job:
+            state, sattr = f"SVG JOB{dots}  (chat LLM swapped out)", c["yellow"] | B
+        elif hi.get("running"):
+            n = hi.get("active", 1)
+            state, sattr = f"THINKING{dots}  ({n} Telegram turn{'s' if n > 1 else ''})", c["mag"] | B
+        elif hi.get("cli"):
+            state, sattr = "CHAT OPEN  (terminal session)", c["cyan"] | B
         local = "127.0.0.1:8080" in hi.get("base_url", "") or "localhost:8080" in hi.get("base_url", "")
         rows = [
             ("STATE", state, sattr),
             ("BUILD", hermes.replace("Hermes Agent ", ""), c["green"] | B),
             ("BRAIN", f"{hi.get('provider')} / {hi.get('model')}", c["green"] | B),
             ("ROUTE", "local llama.cpp :8080" if local else (hi.get("base_url") or "-"), c["cyan"] if local else c["yellow"]),
-            ("GATEWAY", "online" if hi.get("gateway") else "off  (hermes gateway install)", c["green"] if hi.get("gateway") else c["blue"]),
+            ("GATEWAY", ("online  " + " ".join(f"{k}:{v}" for k, v in hi.get("platforms", {}).items())).strip()
+             if hi.get("gateway") else "off  (hermes gateway install)",
+             c["green"] if hi.get("gateway") and all(v == "connected" for v in hi.get("platforms", {}).values())
+             else c["yellow"] if hi.get("gateway") else c["blue"]),
             ("", "", 0),
             ("SESSIONS", str(hi.get("sessions", 0)), c["green"] | B),
             ("SKILLS", str(hi.get("skills", 0)), c["green"] | B),
